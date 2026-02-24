@@ -1,0 +1,150 @@
+
+// ======================================================================
+// Azure Files - Permission Changes Query Pack (RBAC + NTFS/ACL-focused)
+// Tables used:
+//  - AzureActivity (control plane: RBAC role assignment changes)
+//  - StorageFileLogs (data plane: Azure Files operations such as SetInfo)
+// ======================================================================
+
+// ------------------------------
+// Parameters (edit these)
+// ------------------------------
+let lookback = 30d;
+let shareName = "auditdemo";          // Azure Files share name
+let folderPath = "/auditdemo/Demo/";  // Optional: narrow to a subtree (must include leading and trailing slash)
+
+// ======================================================
+// A) SHARE-LEVEL PERMISSION CHANGES (Azure RBAC)
+// Control plane -> AzureActivity
+// ======================================================
+
+// A1) RBAC role assignment changes (create/update/delete) affecting storage resources
+AzureActivity
+| where TimeGenerated > ago(lookback)
+| where OperationNameValue has "Microsoft.Authorization/roleAssignments"
+| where ActivityStatusValue == "Succeeded"
+| project
+    TimeGenerated,
+    OperationNameValue,
+    Caller,
+    ResourceGroup,
+    ResourceProviderValue,
+    ResourceId,
+    Properties
+| order by TimeGenerated desc;
+
+// A2) RBAC role assignment changes scoped to a specific storage account resourceId
+// NOTE: Replace <subId>, <rg>, <storageAccountName> with your values
+let storageAccountResourceId = "/subscriptions/<subId>/resourceGroups/<rg>/providers/Microsoft.Storage/storageAccounts/<storageAccountName>";
+AzureActivity
+| where TimeGenerated > ago(lookback)
+| where ResourceId =~ storageAccountResourceId
+| where OperationNameValue has "Microsoft.Authorization/roleAssignments"
+| where ActivityStatusValue == "Succeeded"
+| extend p = parse_json(Properties)
+| project
+    TimeGenerated,
+    Caller,
+    OperationNameValue,
+    RoleAssignmentId = tostring(p.responseBody.id),
+    RoleDefinitionId = tostring(p.responseBody.properties.roleDefinitionId),
+    PrincipalId = tostring(p.responseBody.properties.principalId),
+    Scope = tostring(p.responseBody.properties.scope)
+| order by TimeGenerated desc;
+
+// ======================================================
+// B) DIRECTORY/FILE-LEVEL PERMISSION CHANGES (Windows ACL / NTFS)
+// Data plane -> StorageFileLogs
+//
+// Practical approach:
+//  - ACL changes typically manifest as attribute/metadata updates (often OperationName contains "SetInfo").
+//  - Filter by share or path via Uri.
+//  - Use identity fields such as AuthenticationType / SmbPrimarySID when present.
+// ======================================================
+
+// B1) Probable ACL/attribute change operations in a specific share (SetInfo)
+StorageFileLogs
+| where TimeGenerated > ago(lookback)
+| where Uri contains ("/" + shareName + "/")
+| where OperationName has "SetInfo"
+| project
+    TimeGenerated,
+    OperationName,
+    Category,
+    Uri,
+    StatusCode,
+    AuthenticationType,
+    SmbPrimarySID,
+    CallerIpAddress,
+    ClientRequestId,
+    CorrelationId
+| order by TimeGenerated desc;
+
+// B2) Probable ACL/attribute change operations within a specific folder subtree (SetInfo)
+StorageFileLogs
+| where TimeGenerated > ago(lookback)
+| where Uri contains folderPath
+| where OperationName has "SetInfo"
+| project
+    TimeGenerated,
+    OperationName,
+    Uri,
+    StatusCode,
+    AuthenticationType,
+    SmbPrimarySID,
+    CallerIpAddress
+| order by TimeGenerated desc;
+
+// B3) Who is changing permissions/attributes the most? (by SMB SID / auth type)
+StorageFileLogs
+| where TimeGenerated > ago(lookback)
+| where Uri contains ("/" + shareName + "/")
+| where OperationName has "SetInfo"
+| summarize Changes = count() by AuthenticationType, SmbPrimarySID
+| order by Changes desc;
+
+// B4) Failed permission/attribute change attempts (high-value for audit/investigation)
+StorageFileLogs
+| where TimeGenerated > ago(lookback)
+| where Uri contains ("/" + shareName + "/")
+| where OperationName has "SetInfo"
+| where StatusCode !in (200, 201, 202, 204)
+| project
+    TimeGenerated,
+    OperationName,
+    Uri,
+    StatusCode,
+    AuthenticationType,
+    SmbPrimarySID,
+    CallerIpAddress
+| order by TimeGenerated desc;
+
+// ======================================================
+// C) Correlate RBAC changes (control plane) with ACL-like changes (data plane)
+// Time + actor view for a single timeline
+// ======================================================
+let window = 24h;
+let rbac =
+    AzureActivity
+    | where TimeGenerated > ago(window)
+    | where OperationNameValue has "Microsoft.Authorization/roleAssignments"
+    | where ActivityStatusValue == "Succeeded"
+    | project TimeGenerated, EventType="RBAC role assignment", Actor=Caller, Target=ResourceId, Detail=OperationNameValue;
+let acl =
+    StorageFileLogs
+    | where TimeGenerated > ago(window)
+    | where Uri contains ("/" + shareName + "/")
+    | where OperationName has "SetInfo"
+    | project TimeGenerated, EventType="ACL/attribute change (SetInfo)", Actor=tostring(SmbPrimarySID), Target=Uri, Detail=OperationName;
+rbac
+| union (acl)
+| order by TimeGenerated desc;
+
+// ======================================================
+// D) Quick sanity check: do we have any Azure Files logs at all?
+// ======================================================
+StorageFileLogs
+| where TimeGenerated > ago(1h)
+| where Uri contains ("/" + shareName + "/")
+| take 50
+| order by TimeGenerated desc
